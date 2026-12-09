@@ -1,0 +1,19 @@
+{
+  "name": "Magic Motion Studio CRM",
+  "short_name": "MMS CRM",
+  "description": "Private leads, follow-ups, and info@magicmotionstudio.com inbox for Magic Motion Studio.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0d0d1e",
+  "theme_color": "#0d0d1e",
+  "icons": [
+    {
+      "src": "/crm-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
