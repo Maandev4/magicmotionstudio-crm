@@ -33,10 +33,18 @@ export type CrmLead = {
   updated_at: string;
 };
 
+export const CRM_MAILBOXES = ["info@magicmotionstudio.com", "usman@magicmotionstudio.com"] as const;
+
+export function mailboxShortLabel(address: string | null | undefined): string {
+  const local = (address || "info@magicmotionstudio.com").split("@")[0];
+  return `${local}@`;
+}
+
 export type CrmEmail = {
   id: string;
   lead_id: string | null;
   direction: "inbound" | "outbound";
+  mailbox: string;
   folder: string;
   message_id: string | null;
   in_reply_to: string | null;

@@ -18,6 +18,7 @@ import {
   EMAIL_TEMPLATES,
   STAGES,
   type CrmActivity,
+  CRM_MAILBOXES,
   type CrmEmail,
   type CrmLead,
   type LeadPriority,
@@ -50,6 +51,7 @@ export function LeadDrawer({ leadId, onClose, onChanged }: Props) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replySubject, setReplySubject] = useState("");
   const [replyBody, setReplyBody] = useState("");
+  const [replyFrom, setReplyFrom] = useState<string>(CRM_MAILBOXES[0]);
   const [sendingReply, setSendingReply] = useState(false);
 
   const flash = (msg: string) => {
@@ -74,6 +76,7 @@ export function LeadDrawer({ leadId, onClose, onChanged }: Props) {
       setPhone(data.lead.phone ?? "");
       setCustomDate(data.lead.next_followup_at ? data.lead.next_followup_at.slice(0, 10) : "");
       const latestEmail = (data.emails ?? [])[0];
+      if (latestEmail?.mailbox) setReplyFrom(latestEmail.mailbox);
       setReplySubject(
         latestEmail
           ? latestEmail.subject.toLowerCase().startsWith("re:")
@@ -114,6 +117,7 @@ export function LeadDrawer({ leadId, onClose, onChanged }: Props) {
         setPhone(data.lead.phone ?? "");
         setCustomDate(data.lead.next_followup_at ? data.lead.next_followup_at.slice(0, 10) : "");
         const latestEmail = (data.emails ?? [])[0];
+        if (latestEmail?.mailbox) setReplyFrom(latestEmail.mailbox);
         setReplySubject(
           latestEmail
             ? latestEmail.subject.toLowerCase().startsWith("re:")
@@ -188,6 +192,7 @@ export function LeadDrawer({ leadId, onClose, onChanged }: Props) {
           leadId: lead.id,
           inReplyTo: latestInbound?.message_id ?? null,
           advanceToQuoted: true,
+          fromMailbox: replyFrom,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; via?: string; error?: string };
@@ -395,9 +400,21 @@ export function LeadDrawer({ leadId, onClose, onChanged }: Props) {
 
               {replyOpen && (
                 <form onSubmit={handleSendReply} className="mt-4 space-y-2.5 border-t border-white/10 pt-4">
-                  <div className="text-[11px] text-white/55">
-                    Sending from <strong className="text-white">info@magicmotionstudio.com</strong> to{" "}
-                    <strong className="text-white">{lead.email}</strong>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-white/55">
+                    <label htmlFor="lead-reply-from">Sending from</label>
+                    <select
+                      id="lead-reply-from"
+                      value={replyFrom}
+                      onChange={(e) => setReplyFrom(e.target.value)}
+                      className="min-h-8 cursor-pointer rounded-lg border border-white/12 bg-[#0d0d1e] px-2 text-[11px] font-bold text-white outline-none focus:border-[#fff259]"
+                    >
+                      {CRM_MAILBOXES.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                    to <strong className="text-white">{lead.email}</strong>
                   </div>
                   <input
                     type="text"

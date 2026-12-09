@@ -70,8 +70,12 @@ CREATE TABLE IF NOT EXISTS crm_emails (
   sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_emails_folder_uid ON crm_emails (folder, imap_uid) WHERE imap_uid IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_emails_msgid ON crm_emails (message_id) WHERE message_id IS NOT NULL;
+ALTER TABLE crm_emails ADD COLUMN IF NOT EXISTS mailbox TEXT NOT NULL DEFAULT 'info@magicmotionstudio.com';
+DROP INDEX IF EXISTS idx_crm_emails_folder_uid;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_emails_mailbox_folder_uid ON crm_emails (mailbox, folder, imap_uid) WHERE imap_uid IS NOT NULL;
+DROP INDEX IF EXISTS idx_crm_emails_msgid;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_crm_emails_mailbox_folder_msgid ON crm_emails (mailbox, folder, message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_crm_emails_mailbox_sent ON crm_emails (mailbox, sent_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_emails_lead ON crm_emails (lead_id, sent_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crm_emails_sent ON crm_emails (sent_at DESC);
 

@@ -6,16 +6,72 @@ import { query } from "@/lib/crm/db";
 import { sendPushAlert } from "@/lib/crm/push";
 import type { CrmEmail } from "@/lib/crm/types";
 
+const PRIMARY_MAILBOX = "info@magicmotionstudio.com";
+
+export type MailboxConfig = {
+  address: string;
+  displayName: string;
+  imapPass: string;
+  smtpUser: string;
+  smtpPass: string;
+};
+
+export type MailboxSyncResult = {
+  mailbox: string;
+  synced: number;
+  newInbound: number;
+  remaining: number;
+  error?: string;
+};
+
+function env(name: string): string {
+  return process.env[name]?.trim() ?? "";
+}
+
+/** All Hostinger mailboxes defined in env (mailbox 1 = info@, mailbox 2 = usman@). */
+export function getConfiguredMailboxes(): MailboxConfig[] {
+  const boxes: MailboxConfig[] = [];
+  const primary = (env("IMAP_USER") || PRIMARY_MAILBOX).toLowerCase();
+  boxes.push({
+    address: primary,
+    displayName: "Magic Motion Studio",
+    imapPass: env("IMAP_PASS"),
+    smtpUser: env("SMTP_USER") || primary,
+    smtpPass: env("SMTP_PASS") || env("IMAP_PASS"),
+  });
+  const second = env("IMAP_USER_2").toLowerCase();
+  if (second && second !== primary) {
+    const local = second.split("@")[0];
+    boxes.push({
+      address: second,
+      displayName: `${local.charAt(0).toUpperCase()}${local.slice(1)} | Magic Motion Studio`,
+      imapPass: env("IMAP_PASS_2"),
+      smtpUser: env("SMTP_USER_2") || second,
+      smtpPass: env("SMTP_PASS_2") || env("IMAP_PASS_2"),
+    });
+  }
+  return boxes;
+}
+
+export function getMailboxStatus(): { address: string; imapConfigured: boolean; smtpConfigured: boolean }[] {
+  return getConfiguredMailboxes().map((b) => ({
+    address: b.address,
+    imapConfigured: Boolean(b.imapPass),
+    smtpConfigured: Boolean(b.smtpPass),
+  }));
+}
+
 export function isImapConfigured(): boolean {
-  return Boolean((process.env.IMAP_USER || "info@magicmotionstudio.com") && process.env.IMAP_PASS?.trim());
+  return getConfiguredMailboxes().some((b) => b.imapPass);
 }
 
 export function isSmtpConfigured(): boolean {
-  return Boolean(process.env.SMTP_PASS?.trim() || process.env.IMAP_PASS?.trim());
+  return getConfiguredMailboxes().some((b) => b.smtpPass);
 }
 
-function getMailboxAddress(): string {
-  return (process.env.IMAP_USER || "info@magicmotionstudio.com").trim().toLowerCase();
+function getSyncLimit(): number {
+  const n = Number(env("IMAP_SYNC_LIMIT") || "250");
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 250;
 }
 
 function extractPlainText(raw: string): string {
@@ -73,24 +129,27 @@ function stripHtml(html: string): string {
     .trim();
 }
 
-export async function syncHostingerMail(): Promise<{ synced: number; newInbound: number; error?: string }> {
-  if (!isImapConfigured()) {
-    return { synced: 0, newInbound: 0, error: "IMAP_PASS is not configured yet" };
-  }
-  const mailbox = getMailboxAddress();
+// Vercel serverless budget: stop fetching before the function times out; the next sync resumes.
+const SYNC_TIME_BUDGET_MS = 50_000;
+const FETCH_CHUNK = 25;
+
+async function syncOneMailbox(
+  box: MailboxConfig,
+  leadByEmail: Map<string, string>,
+  deadline: number,
+  recentInboundCutoff: number,
+): Promise<MailboxSyncResult & { recentInbound: number }> {
+  const result = { mailbox: box.address, synced: 0, newInbound: 0, remaining: 0, recentInbound: 0 };
+  if (!box.imapPass) return { ...result, error: `IMAP password not set for ${box.address}` };
+
   const client = new ImapFlow({
-    host: process.env.IMAP_HOST?.trim() || "imap.hostinger.com",
-    port: Number(process.env.IMAP_PORT || "993"),
+    host: env("IMAP_HOST") || "imap.hostinger.com",
+    port: Number(env("IMAP_PORT") || "993"),
     secure: true,
-    auth: {
-      user: mailbox,
-      pass: process.env.IMAP_PASS!.trim(),
-    },
+    auth: { user: box.address, pass: box.imapPass },
     logger: false,
   });
-
-  let synced = 0;
-  let newInbound = 0;
+  const limit = getSyncLimit();
 
   try {
     await client.connect();
@@ -98,84 +157,112 @@ export async function syncHostingerMail(): Promise<{ synced: number; newInbound:
     const sentBox =
       list.find((b) => b.specialUse === "\\Sent" || /^sent$/i.test(b.name) || /sent/i.test(b.path))?.path ?? null;
 
-    const folders: { path: string; direction: "inbound" | "outbound"; limit: number }[] = [
-      { path: "INBOX", direction: "inbound", limit: 35 },
-      ...(sentBox ? [{ path: sentBox, direction: "outbound" as const, limit: 20 }] : []),
+    const folders: { path: string; direction: "inbound" | "outbound" }[] = [
+      { path: "INBOX", direction: "inbound" },
+      ...(sentBox ? [{ path: sentBox, direction: "outbound" as const }] : []),
     ];
 
-    const leadRows = await query<{ id: string; email: string }>(`SELECT id, LOWER(email) AS email FROM crm_leads`);
-    const leadByEmail = new Map(leadRows.rows.map((r) => [r.email, r.id]));
-
     for (const f of folders) {
+      if (Date.now() > deadline) break;
       const lock = await client.getMailboxLock(f.path);
       try {
-        const total = client.mailbox && typeof client.mailbox === "object" ? client.mailbox.exists : 0;
-        if (!total) continue;
-        const start = Math.max(1, total - f.limit + 1);
-        for await (const msg of client.fetch(`${start}:*`, {
-          uid: true,
-          envelope: true,
-          flags: true,
-          source: true,
-          internalDate: true,
-        })) {
-          const env = msg.envelope;
-          const fromObj = env?.from?.[0];
-          const toObj = env?.to?.[0];
-          const fromEmail = (fromObj?.address || "").toLowerCase();
-          const fromName = fromObj?.name || fromEmail;
-          const toEmail = (toObj?.address || mailbox).toLowerCase();
-          if (!fromEmail) continue;
+        const allUids = (await client.search({ all: true }, { uid: true })) || [];
+        if (allUids.length === 0) continue;
 
-          const counterpart = f.direction === "inbound" ? fromEmail : toEmail;
-          const leadId = leadByEmail.get(counterpart) ?? null;
-          const rawSource = msg.source ? msg.source.toString("utf8") : "";
-          const bodyText = rawSource ? extractPlainText(rawSource) : "";
-          const snippet = bodyText.replace(/\s+/g, " ").trim().slice(0, 180);
-          const isRead = f.direction === "outbound" || Boolean(msg.flags?.has("\\Seen"));
-          const sentAt = new Date(env?.date || msg.internalDate || Date.now()).toISOString();
-          const msgId = env?.messageId?.trim() || null;
-          const inReplyTo = env?.inReplyTo?.trim() || null;
+        // Skip UIDs we already stored BEFORE downloading any message source.
+        const existing = await query<{ imap_uid: string }>(
+          `SELECT imap_uid::text AS imap_uid FROM crm_emails
+           WHERE mailbox = $1 AND folder = $2 AND imap_uid IS NOT NULL`,
+          [box.address, f.path],
+        );
+        const have = new Set(existing.rows.map((r) => Number(r.imap_uid)));
+        const missing = allUids.filter((u) => !have.has(u)).sort((a, b) => b - a); // newest first
+        const batch = missing.slice(0, limit);
+        result.remaining += missing.length - batch.length;
 
-          const res = await query<{ id: string }>(
-            `INSERT INTO crm_emails (
-               id, lead_id, direction, imap_uid, folder, message_id, in_reply_to,
-               from_email, from_name, to_email, subject, body_text, snippet, is_read, sent_at
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-             ON CONFLICT (folder, imap_uid) WHERE imap_uid IS NOT NULL DO NOTHING
-             RETURNING id`,
-            [
-              crypto.randomUUID(),
-              leadId,
-              f.direction,
-              msg.uid,
-              f.path,
-              msgId,
-              inReplyTo,
-              fromEmail,
-              fromName,
-              toEmail,
-              env?.subject?.trim() || "(no subject)",
-              bodyText,
-              snippet,
-              isRead,
-              sentAt,
-            ],
-          );
+        for (let i = 0; i < batch.length; i += FETCH_CHUNK) {
+          if (Date.now() > deadline) {
+            result.remaining += batch.length - i;
+            break;
+          }
+          const chunk = batch.slice(i, i + FETCH_CHUNK);
+          for await (const msg of client.fetch(
+            chunk.join(","),
+            { uid: true, envelope: true, flags: true, source: true, internalDate: true },
+            { uid: true },
+          )) {
+            const env = msg.envelope;
+            const fromObj = env?.from?.[0];
+            const fromEmail = (fromObj?.address || "").toLowerCase();
+            const fromName = fromObj?.name || fromEmail;
+            const toList = (env?.to ?? []).map((t) => (t.address || "").toLowerCase()).filter(Boolean);
+            const toEmail = toList[0] || box.address;
+            if (!fromEmail) continue;
 
-          if (res.rowCount && res.rowCount > 0) {
-            synced++;
-            if (f.direction === "inbound") {
-              newInbound++;
-              if (leadId) {
-                await query(
-                  `UPDATE crm_leads
-                   SET last_reply_at = GREATEST(COALESCE(last_reply_at, $2::timestamptz), $2::timestamptz),
-                       unread_count = unread_count + CASE WHEN $3 THEN 0 ELSE 1 END,
-                       updated_at = NOW()
-                   WHERE id = $1`,
-                  [leadId, sentAt, isRead],
-                );
+            const counterparts = f.direction === "inbound" ? [fromEmail] : toList.length ? toList : [toEmail];
+            const leadId = counterparts.map((c) => leadByEmail.get(c)).find(Boolean) ?? null;
+            const sentAt = new Date(env?.date || msg.internalDate || Date.now()).toISOString();
+            const msgId = env?.messageId?.trim() || null;
+            const inReplyTo = env?.inReplyTo?.trim() || null;
+
+            // A reply sent from the CRM is stored without a UID; claim it instead of duplicating it.
+            if (f.direction === "outbound" && msgId) {
+              const claimed = await query(
+                `UPDATE crm_emails SET imap_uid = $1, folder = $2
+                 WHERE mailbox = $3 AND message_id = $4 AND imap_uid IS NULL AND direction = 'outbound'`,
+                [msg.uid, f.path, box.address, msgId],
+              );
+              if (claimed.rowCount && claimed.rowCount > 0) continue;
+            }
+
+            const rawSource = msg.source ? msg.source.toString("utf8") : "";
+            const bodyText = rawSource ? extractPlainText(rawSource) : "";
+            const snippet = bodyText.replace(/\s+/g, " ").trim().slice(0, 180);
+            const isRead = f.direction === "outbound" || Boolean(msg.flags?.has("\\Seen"));
+
+            // Untargeted DO NOTHING also absorbs (mailbox, folder, message_id) duplicates instead of aborting the sync.
+            const res = await query<{ id: string }>(
+              `INSERT INTO crm_emails (
+                 id, lead_id, direction, mailbox, imap_uid, folder, message_id, in_reply_to,
+                 from_email, from_name, to_email, subject, body_text, snippet, is_read, sent_at
+               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+               ON CONFLICT DO NOTHING
+               RETURNING id`,
+              [
+                crypto.randomUUID(),
+                leadId,
+                f.direction,
+                box.address,
+                msg.uid,
+                f.path,
+                msgId,
+                inReplyTo,
+                fromEmail,
+                fromName,
+                toEmail,
+                env?.subject?.trim() || "(no subject)",
+                bodyText,
+                snippet,
+                isRead,
+                sentAt,
+              ],
+            );
+
+            if (res.rowCount && res.rowCount > 0) {
+              result.synced++;
+              if (f.direction === "inbound") {
+                result.newInbound++;
+                if (!isRead && new Date(sentAt).getTime() >= recentInboundCutoff) result.recentInbound++;
+                if (leadId) {
+                  await query(
+                    `UPDATE crm_leads
+                     SET last_reply_at = GREATEST(COALESCE(last_reply_at, $2::timestamptz), $2::timestamptz),
+                         unread_count = unread_count + CASE WHEN $3 THEN 0 ELSE 1 END,
+                         updated_at = NOW()
+                     WHERE id = $1`,
+                    [leadId, sentAt, isRead],
+                  );
+                }
               }
             }
           }
@@ -184,22 +271,69 @@ export async function syncHostingerMail(): Promise<{ synced: number; newInbound:
         lock.release();
       }
     }
-
-    if (newInbound > 0) {
-      await sendPushAlert({
-        title: `${newInbound} new email${newInbound > 1 ? "s" : ""} in info@`,
-        body: "Tap to read & reply in Magic Motion Studio CRM",
-        url: "/?tab=inbox",
-        tag: "crm-mail-sync",
-      }).catch(() => {});
-    }
-
-    return { synced, newInbound };
+    return result;
   } catch (err) {
-    return { synced, newInbound, error: err instanceof Error ? err.message : "IMAP sync failed" };
+    return { ...result, error: err instanceof Error ? err.message : "IMAP sync failed" };
   } finally {
     await client.logout().catch(() => {});
   }
+}
+
+export async function syncHostingerMail(): Promise<{
+  synced: number;
+  newInbound: number;
+  remaining: number;
+  mailboxes: MailboxSyncResult[];
+  error?: string;
+}> {
+  const boxes = getConfiguredMailboxes();
+  if (!boxes.some((b) => b.imapPass)) {
+    return { synced: 0, newInbound: 0, remaining: 0, mailboxes: [], error: "IMAP_PASS is not configured yet" };
+  }
+
+  const leadRows = await query<{ id: string; email: string }>(`SELECT id, LOWER(email) AS email FROM crm_leads`);
+  const leadByEmail = new Map(leadRows.rows.map((r) => [r.email, r.id]));
+  const deadline = Date.now() + SYNC_TIME_BUDGET_MS;
+  // Only alert the phone about genuinely new mail, not a history backfill.
+  const recentInboundCutoff = Date.now() - 3 * 24 * 60 * 60 * 1000;
+
+  const perBox: (MailboxSyncResult & { recentInbound: number })[] = [];
+  for (const box of boxes) {
+    perBox.push(await syncOneMailbox(box, leadByEmail, deadline, recentInboundCutoff));
+  }
+
+  const synced = perBox.reduce((n, r) => n + r.synced, 0);
+  const newInbound = perBox.reduce((n, r) => n + r.newInbound, 0);
+  const remaining = perBox.reduce((n, r) => n + r.remaining, 0);
+  const recent = perBox.filter((r) => r.recentInbound > 0);
+  const recentTotal = recent.reduce((n, r) => n + r.recentInbound, 0);
+
+  if (recentTotal > 0) {
+    const where = recent.map((r) => r.mailbox.split("@")[0] + "@").join(" & ");
+    await sendPushAlert({
+      title: `${recentTotal} new email${recentTotal > 1 ? "s" : ""} in ${where}`,
+      body: "Tap to read & reply in Magic Motion Studio CRM",
+      url: "/?tab=inbox",
+      tag: "crm-mail-sync",
+    }).catch(() => {});
+  }
+
+  const errors = perBox.filter((r) => r.error).map((r) => `${r.mailbox}: ${r.error}`);
+  // Only fail the whole sync if every mailbox failed.
+  const error = errors.length > 0 && errors.length === perBox.length ? errors.join("; ") : undefined;
+  return {
+    synced,
+    newInbound,
+    remaining,
+    mailboxes: perBox.map((r) => ({
+      mailbox: r.mailbox,
+      synced: r.synced,
+      newInbound: r.newInbound,
+      remaining: r.remaining,
+      ...(r.error ? { error: r.error } : {}),
+    })),
+    ...(error ? { error } : {}),
+  };
 }
 
 export async function sendCrmEmail(params: {
@@ -209,8 +343,14 @@ export async function sendCrmEmail(params: {
   leadId?: string | null;
   inReplyTo?: string | null;
   advanceToQuoted?: boolean;
+  fromMailbox?: string | null;
 }): Promise<{ ok: boolean; email?: CrmEmail; via?: "smtp" | "resend"; error?: string }> {
-  const fromEmail = getMailboxAddress();
+  const boxes = getConfiguredMailboxes();
+  const wanted = params.fromMailbox?.trim().toLowerCase();
+  const box = wanted ? boxes.find((b) => b.address === wanted) : boxes[0];
+  if (!box) return { ok: false, error: `${wanted} is not configured (set IMAP_USER_2 / IMAP_PASS_2)` };
+  const fromEmail = box.address;
+  const fromHeader = `${box.displayName} <${fromEmail}>`;
   const toEmail = params.to.trim().toLowerCase();
   const subject = params.subject.replace(/[\r\n]+/g, " ").trim().slice(0, 240);
   const text = params.text.trim();
@@ -219,18 +359,16 @@ export async function sendCrmEmail(params: {
   let sentMessageId: string | null = null;
   let via: "smtp" | "resend" = "smtp";
 
-  if (isSmtpConfigured()) {
+  if (box.smtpPass) {
+    const port = Number(env("SMTP_PORT") || "465");
     const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST?.trim() || "smtp.hostinger.com",
-      port: Number(process.env.SMTP_PORT || "465"),
-      secure: Number(process.env.SMTP_PORT || "465") === 465,
-      auth: {
-        user: (process.env.SMTP_USER || fromEmail).trim(),
-        pass: (process.env.SMTP_PASS || process.env.IMAP_PASS)!.trim(),
-      },
+      host: env("SMTP_HOST") || "smtp.hostinger.com",
+      port,
+      secure: port === 465,
+      auth: { user: box.smtpUser, pass: box.smtpPass },
     });
     const info = await transporter.sendMail({
-      from: `Magic Motion Studio <${fromEmail}>`,
+      from: fromHeader,
       to: toEmail,
       subject,
       text,
@@ -258,7 +396,7 @@ export async function sendCrmEmail(params: {
     const data = (await res.json().catch(() => ({}))) as { id?: string };
     sentMessageId = data.id ? `<${data.id}@resend.dev>` : null;
   } else {
-    return { ok: false, error: "Set SMTP_PASS / IMAP_PASS (Hostinger) or RESEND_API_KEY to send emails" };
+    return { ok: false, error: `Set the Hostinger SMTP/IMAP password for ${fromEmail} or RESEND_API_KEY to send emails` };
   }
 
   let leadId = params.leadId ?? null;
@@ -269,9 +407,9 @@ export async function sendCrmEmail(params: {
 
   const saved = await query<CrmEmail>(
     `INSERT INTO crm_emails (
-       id, lead_id, direction, folder, message_id, in_reply_to,
+       id, lead_id, direction, mailbox, folder, message_id, in_reply_to,
        from_email, from_name, to_email, subject, body_text, snippet, is_read, sent_at
-     ) VALUES ($1,$2,'outbound','Sent',$3,$4,$5,'Magic Motion Studio',$6,$7,$8,$9,TRUE,NOW())
+     ) VALUES ($1,$2,'outbound',$10,'Sent',$3,$4,$5,$11,$6,$7,$8,$9,TRUE,NOW())
      RETURNING *`,
     [
       crypto.randomUUID(),
@@ -283,6 +421,8 @@ export async function sendCrmEmail(params: {
       subject,
       text,
       text.replace(/\s+/g, " ").slice(0, 180),
+      fromEmail,
+      box.displayName,
     ],
   );
 
@@ -300,7 +440,7 @@ export async function sendCrmEmail(params: {
     );
     await query(
       `INSERT INTO crm_activities (id, lead_id, kind, body) VALUES ($1, $2, 'email_sent', $3)`,
-      [crypto.randomUUID(), leadId, `Sent email "${subject}" via ${via.toUpperCase()}`],
+      [crypto.randomUUID(), leadId, `Sent email "${subject}" from ${fromEmail} via ${via.toUpperCase()}`],
     );
   }
 

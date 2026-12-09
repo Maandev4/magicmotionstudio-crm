@@ -11,7 +11,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { EMAIL_TEMPLATES, type CrmEmail } from "@/lib/crm/types";
+import { CRM_MAILBOXES, EMAIL_TEMPLATES, mailboxShortLabel, type CrmEmail } from "@/lib/crm/types";
 import { formatRelative } from "@/components/crm/helpers";
 
 export type InboxEmail = CrmEmail & {
@@ -19,13 +19,40 @@ export type InboxEmail = CrmEmail & {
   lead_stage?: string | null;
 };
 
+type MailboxFilter = "all" | (typeof CRM_MAILBOXES)[number];
+type ListFilter = "all" | "unread" | "leads" | "sent";
+
+function mailUrl(filter: ListFilter, mailbox: MailboxFilter): string {
+  return `/api/mail?filter=${filter}&mailbox=${encodeURIComponent(mailbox)}`;
+}
+
+function MailboxSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="flex items-center gap-2 text-xs font-semibold text-white/65">
+      From
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="min-h-9 cursor-pointer rounded-lg border border-white/12 bg-[#0d0d1e] px-2.5 text-xs text-white outline-none focus:border-[#fff259]"
+      >
+        {CRM_MAILBOXES.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 type Props = {
   onOpenLead: (leadId: string) => void;
   onDataChanged: () => void;
 };
 
 export function InboxView({ onOpenLead, onDataChanged }: Props) {
-  const [filter, setFilter] = useState<"all" | "unread" | "leads" | "sent">("all");
+  const [filter, setFilter] = useState<ListFilter>("all");
+  const [mailboxFilter, setMailboxFilter] = useState<MailboxFilter>("all");
   const [emails, setEmails] = useState<InboxEmail[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -34,6 +61,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
 
   // Reply state
   const [replyText, setReplyText] = useState("");
+  const [replyFrom, setReplyFrom] = useState<string>(CRM_MAILBOXES[0]);
   const [sending, setSending] = useState(false);
 
   // New Email modal
@@ -41,14 +69,15 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
   const [newTo, setNewTo] = useState("");
   const [newSubject, setNewSubject] = useState("");
   const [newBody, setNewBody] = useState("");
+  const [composeFrom, setComposeFrom] = useState<string>(CRM_MAILBOXES[0]);
 
   const flash = (msg: string) => {
     setNotice(msg);
     setTimeout(() => setNotice(null), 4000);
   };
 
-  const fetchEmails = useCallback(async (activeFilter: "all" | "unread" | "leads" | "sent") => {
-    const res = await fetch(`/api/mail?filter=${activeFilter}`, { cache: "no-store" });
+  const fetchEmails = useCallback(async (activeFilter: ListFilter, activeMailbox: MailboxFilter) => {
+    const res = await fetch(mailUrl(activeFilter, activeMailbox), { cache: "no-store" });
     const data = (await res.json()) as { ok?: boolean; emails?: InboxEmail[] };
     if (data.ok && data.emails) {
       setEmails(data.emails);
@@ -58,13 +87,13 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
 
   const loadEmails = useCallback(async () => {
     setLoading(true);
-    await fetchEmails(filter);
-  }, [fetchEmails, filter]);
+    await fetchEmails(filter, mailboxFilter);
+  }, [fetchEmails, filter, mailboxFilter]);
 
   useEffect(() => {
     let active = true;
     void (async () => {
-      const res = await fetch(`/api/mail?filter=${filter}`, { cache: "no-store" });
+      const res = await fetch(mailUrl(filter, mailboxFilter), { cache: "no-store" });
       const data = (await res.json()) as { ok?: boolean; emails?: InboxEmail[] };
       if (!active) return;
       if (data.ok && data.emails) setEmails(data.emails);
@@ -73,13 +102,14 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
     return () => {
       active = false;
     };
-  }, [filter]);
+  }, [filter, mailboxFilter]);
 
   const selected = emails.find((e) => e.id === selectedId) ?? null;
 
   async function selectEmail(email: InboxEmail) {
     setSelectedId(email.id);
     setReplyText("");
+    setReplyFrom(email.mailbox || CRM_MAILBOXES[0]);
     if (!email.is_read) {
       setEmails((prev) => prev.map((m) => (m.id === email.id ? { ...m, is_read: true } : m)));
       await fetch("/api/mail", {
@@ -95,14 +125,25 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
     setSyncing(true);
     try {
       const res = await fetch("/api/mail/sync", { method: "POST" });
-      const data = (await res.json()) as { ok?: boolean; synced?: number; newInbound?: number; error?: string };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        synced?: number;
+        newInbound?: number;
+        remaining?: number;
+        mailboxes?: { mailbox: string; synced: number; error?: string }[];
+        error?: string;
+      };
       if (!data.ok) {
-        flash(data.error || "IMAP sync failed. Check IMAP_PASS in Hostinger Env Vars.");
+        flash(data.error || "IMAP sync failed. Check IMAP_PASS / IMAP_PASS_2 in Vercel Env Vars.");
       } else {
+        const parts = (data.mailboxes ?? []).map((m) =>
+          m.error ? `${mailboxShortLabel(m.mailbox)} failed` : `${mailboxShortLabel(m.mailbox)} +${m.synced}`,
+        );
+        const more = data.remaining ? ` · ${data.remaining} older left, tap Sync again` : "";
         flash(
           data.synced
-            ? `Synced ${data.synced} new message${data.synced > 1 ? "s" : ""} from info@magicmotionstudio.com`
-            : "Inbox is already up to date",
+            ? `Synced ${data.synced} new message${data.synced > 1 ? "s" : ""} (${parts.join(", ")})${more}`
+            : `Inbox is already up to date${parts.length ? ` (${parts.join(", ")})` : ""}${more}`,
         );
         await loadEmails();
         onDataChanged();
@@ -140,6 +181,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
           leadId: selected.lead_id,
           inReplyTo: selected.message_id,
           advanceToQuoted: true,
+          fromMailbox: replyFrom,
         }),
       });
       const data = (await res.json()) as { ok?: boolean; error?: string; via?: string };
@@ -164,7 +206,12 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
       const res = await fetch("/api/mail", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: newTo.trim(), subject: newSubject.trim(), text: newBody.trim() }),
+        body: JSON.stringify({
+          to: newTo.trim(),
+          subject: newSubject.trim(),
+          text: newBody.trim(),
+          fromMailbox: composeFrom,
+        }),
       });
       const data = (await res.json()) as { ok?: boolean; error?: string };
       if (!data.ok) {
@@ -175,7 +222,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
       setNewTo("");
       setNewSubject("");
       setNewBody("");
-      flash("Email sent from info@magicmotionstudio.com");
+      flash(`Email sent from ${composeFrom}`);
       await loadEmails();
       onDataChanged();
     } finally {
@@ -227,9 +274,31 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
             className="inline-flex min-h-10 cursor-pointer items-center gap-1.5 rounded-xl bg-[#fff259] px-3.5 font-[family-name:var(--font-dm)] text-xs font-extrabold text-[#0d0d1e] hover:bg-[#ffe824] disabled:opacity-60"
           >
             <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
-            {syncing ? "Syncing..." : "Sync info@ Mail"}
+            {syncing ? "Syncing..." : "Sync All Mail"}
           </button>
         </div>
+      </div>
+
+      {/* Mailbox filter */}
+      <div className="flex flex-wrap gap-1.5">
+        {(["all", ...CRM_MAILBOXES] as const).map((box) => (
+          <button
+            key={box}
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              setSelectedId(null);
+              setMailboxFilter(box);
+            }}
+            className={`min-h-8 cursor-pointer rounded-full px-3 text-[11px] font-bold transition ${
+              mailboxFilter === box
+                ? "bg-[#ff3fac] text-white"
+                : "border border-white/10 bg-[#15152c] text-white/65 hover:text-white"
+            }`}
+          >
+            {box === "all" ? "All Mailboxes" : mailboxShortLabel(box)}
+          </button>
+        ))}
       </div>
 
       {notice && (
@@ -253,7 +322,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
               <Inbox className="mx-auto mb-2 size-8 text-white/25" />
               <p className="text-sm font-bold text-white">No emails synced yet</p>
               <p className="mt-1 text-xs text-white/55">
-                Tap &ldquo;Sync info@ Mail&rdquo; to pull your Hostinger inbox &amp; sent messages.
+                Tap &ldquo;Sync All Mail&rdquo; to pull your Hostinger inboxes &amp; sent messages.
               </p>
             </div>
           ) : (
@@ -278,7 +347,12 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
                             {m.direction === "outbound" ? `To: ${m.to_email}` : m.from_name || m.from_email}
                           </span>
                         </span>
-                        <span className="shrink-0 text-[11px] text-white/45">{formatRelative(m.sent_at)}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <span className="rounded-full bg-white/8 px-1.5 py-0.5 text-[10px] font-bold text-white/60">
+                            {mailboxShortLabel(m.mailbox)}
+                          </span>
+                          <span className="text-[11px] text-white/45">{formatRelative(m.sent_at)}</span>
+                        </span>
                       </div>
                       <p className="truncate text-xs font-semibold text-white/85">{m.subject}</p>
                       <p className="mt-0.5 truncate text-[11px] text-white/50">{m.snippet}</p>
@@ -377,7 +451,8 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
                   placeholder={`Reply to ${selected.direction === "inbound" ? selected.from_email : selected.to_email}...`}
                   className="w-full rounded-xl border border-white/12 bg-[#0d0d1e] p-3 text-sm text-white outline-none focus:border-[#fff259]"
                 />
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <MailboxSelect value={replyFrom} onChange={setReplyFrom} />
                   <button
                     type="submit"
                     disabled={sending}
@@ -398,7 +473,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
           <div className="w-full max-w-[520px] rounded-3xl border border-white/12 bg-[#15152c] p-5 shadow-2xl sm:p-6">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="font-[family-name:var(--font-dm)] text-base font-extrabold text-white">
-                New Email from info@magicmotionstudio.com
+                New Email
               </h3>
               <button
                 type="button"
@@ -409,6 +484,7 @@ export function InboxView({ onOpenLead, onDataChanged }: Props) {
               </button>
             </div>
             <form onSubmit={handleComposeSend} className="space-y-3">
+              <MailboxSelect value={composeFrom} onChange={setComposeFrom} />
               <input
                 type="email"
                 required

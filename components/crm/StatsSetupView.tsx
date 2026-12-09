@@ -14,6 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { formatMoney, urlBase64ToUint8Array } from "@/components/crm/helpers";
+import { CRM_MAILBOXES } from "@/lib/crm/types";
 
 export type CrmStats = {
   totalLeads: number;
@@ -33,6 +34,8 @@ export type CrmStats = {
 export type CrmStatus = {
   adminEmail: string;
   mailbox: string;
+  mailboxes?: string[];
+  mailboxStatus?: { address: string; imapConfigured: boolean; smtpConfigured: boolean }[];
   dbConfigured: boolean;
   dbConnected: boolean;
   dbError: string | null;
@@ -231,12 +234,22 @@ export function SetupView({ status, onRefresh }: { status: CrmStatus | null; onR
         : "Add CRM_WEBHOOK_SECRET in both projects",
       icon: Globe,
     },
-    {
-      label: `Hostinger IMAP Inbox (${status?.mailbox ?? "info@magicmotionstudio.com"})`,
-      ok: Boolean(status?.imapConfigured),
-      detail: status?.imapConfigured ? "Ready to sync incoming & sent mail" : "Add IMAP_PASS in Vercel Environment Variables",
-      icon: Mail,
-    },
+    ...CRM_MAILBOXES.map((address, i) => {
+      const box = status?.mailboxStatus?.find((m) => m.address === address);
+      const suffix = i === 0 ? "" : "_2";
+      return {
+        label: `Hostinger Mailbox (${address})`,
+        ok: Boolean(box?.imapConfigured && box?.smtpConfigured),
+        detail: !box
+          ? `Add IMAP_USER${suffix}=${address} & IMAP_PASS${suffix} in Vercel Environment Variables`
+          : box.imapConfigured && box.smtpConfigured
+            ? "IMAP sync + SMTP sending ready"
+            : box.imapConfigured
+              ? `IMAP ready · add SMTP_PASS${suffix} (or IMAP_PASS${suffix}) to send`
+              : `Add IMAP_PASS${suffix} to sync this mailbox`,
+        icon: Mail,
+      };
+    }),
     {
       label: "Outbound Reply (Hostinger SMTP / Resend)",
       ok: Boolean(status?.smtpConfigured || status?.resendConfigured),
@@ -346,6 +359,9 @@ export function SetupView({ status, onRefresh }: { status: CrmStatus | null; onR
             "IMAP_PASS=(Hostinger mailbox password)",
             "SMTP_HOST=smtp.hostinger.com",
             "SMTP_PASS=(Hostinger mailbox password)",
+            "IMAP_USER_2=usman@magicmotionstudio.com",
+            "IMAP_PASS_2=(usman@ mailbox password)",
+            "IMAP_SYNC_LIMIT=250 (per folder, per sync)",
             "CRM_WEBHOOK_SECRET (shared with magicmotionstudio.com)",
             "VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY",
           ].map((item) => (

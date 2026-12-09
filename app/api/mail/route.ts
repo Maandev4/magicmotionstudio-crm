@@ -15,10 +15,18 @@ export async function GET(req: Request) {
   const url = new URL(req.url);
   const filter = url.searchParams.get("filter") || "all";
 
-  let where = "";
-  if (filter === "unread") where = "WHERE e.direction = 'inbound' AND e.is_read = FALSE";
-  else if (filter === "leads") where = "WHERE e.lead_id IS NOT NULL";
-  else if (filter === "sent") where = "WHERE e.direction = 'outbound'";
+  const mailbox = (url.searchParams.get("mailbox") || "all").trim().toLowerCase();
+
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  if (filter === "unread") conditions.push("e.direction = 'inbound' AND e.is_read = FALSE");
+  else if (filter === "leads") conditions.push("e.lead_id IS NOT NULL");
+  else if (filter === "sent") conditions.push("e.direction = 'outbound'");
+  if (mailbox !== "all") {
+    params.push(mailbox);
+    conditions.push(`e.mailbox = $${params.length}`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
   try {
     const res = await query<EmailWithLead>(
@@ -27,7 +35,8 @@ export async function GET(req: Request) {
        LEFT JOIN crm_leads l ON l.id = e.lead_id
        ${where}
        ORDER BY e.sent_at DESC
-       LIMIT 120`,
+       LIMIT 300`,
+      params,
     );
     return NextResponse.json({ ok: true, dbConfigured: true, emails: res.rows }, { status: 200, headers: HEADERS });
   } catch (err) {
@@ -43,7 +52,7 @@ export async function POST(req: Request) {
   if (!session) return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401, headers: HEADERS });
   if (!isDbConfigured()) return NextResponse.json({ ok: false, error: "DATABASE_URL is not configured" }, { status: 503, headers: HEADERS });
 
-  let body: { to?: string; subject?: string; text?: string; leadId?: string | null; inReplyTo?: string | null; advanceToQuoted?: boolean };
+  let body: { to?: string; subject?: string; text?: string; leadId?: string | null; inReplyTo?: string | null; advanceToQuoted?: boolean; fromMailbox?: string | null };
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -58,6 +67,7 @@ export async function POST(req: Request) {
       leadId: body.leadId ?? null,
       inReplyTo: body.inReplyTo ?? null,
       advanceToQuoted: body.advanceToQuoted !== false,
+      fromMailbox: body.fromMailbox ? String(body.fromMailbox) : null,
     });
     if (!result.ok) {
       return NextResponse.json({ ok: false, error: result.error }, { status: 400, headers: HEADERS });

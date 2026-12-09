@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAdminEmail, getCrmSession } from "@/lib/crm/auth";
 import { ensureCrmSchema, isDbConfigured, query } from "@/lib/crm/db";
-import { isImapConfigured, isSmtpConfigured } from "@/lib/crm/mail";
+import { getMailboxStatus, isImapConfigured, isSmtpConfigured } from "@/lib/crm/mail";
 import { getVapidPublicKey, isPushConfigured } from "@/lib/crm/push";
 
 const HEADERS = { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex, nofollow, noarchive" };
@@ -26,11 +26,15 @@ export async function GET() {
     }
   }
 
+  const mailboxStatus = getMailboxStatus();
+
   return NextResponse.json(
     {
       ok: true,
       adminEmail: getAdminEmail(),
-      mailbox: (process.env.IMAP_USER || "info@magicmotionstudio.com").trim().toLowerCase(),
+      mailbox: mailboxStatus[0]?.address ?? "info@magicmotionstudio.com",
+      mailboxes: mailboxStatus.map((m) => m.address),
+      mailboxStatus,
       dbConfigured,
       dbConnected,
       dbError,
